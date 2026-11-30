@@ -50,6 +50,38 @@ class RulesByHand(unittest.TestCase):
         self.assertEqual(r["rejection_rate"], 0.0)
 
 
+class SensitivityConstants(unittest.TestCase):
+    def tearDown(self):
+        evaluate.set_constants()
+
+    def test_override_changes_dynamics_and_resets(self):
+        evaluate.set_constants(MISS_WORK=5, LONG_LEN=7)
+        # A B request on server 0 (cache A) misses: 5 prefill + 7 decode = 12 > cap 10 -> rejected,
+        # so the same request fits only with a larger cap.
+        self.assertEqual(evaluate.run([("B", 7)], "round_robin")["rejection_rate"], 1.0)
+        self.assertEqual(evaluate.run([("B", 7)], "round_robin", capacity=14)["mean_time"], 12.0)
+        self.assertEqual(main.LONG_LEN, 7)  # main's copy follows the override
+        evaluate.set_constants()
+        self.assertEqual((model.MISS_WORK, model.LONG_LEN, main.LONG_LEN), (3, 5, 5))
+
+    def test_unknown_constant_rejected(self):
+        with self.assertRaises(ValueError):
+            evaluate.set_constants(CAPACITY=4)  # capacity is a run() argument, not a constant
+
+    def test_oracle_beats_simple_rules_with_large_miss_cost(self):
+        # The oracle maximizes DISCOUNTED reward (gamma 0.95), so on the undiscounted
+        # cost per request QMDP can tie it within noise when misses dominate (it does
+        # at MISS_WORK=7). Here we only require it to beat clearly weaker policies.
+        evaluate.set_constants(MISS_WORK=7)
+        costs = {p: 0.0 for p in ("oracle", "shortest_queue", "belief_greedy")}
+        for seed in range(3):
+            trace = main.generate_trace(1500, seed=seed, arrival_probability=0.35)
+            for p in costs:
+                costs[p] += evaluate.run(trace, p, arrival_probability=0.35)["cost_per_request"]
+        for p, c in costs.items():
+            self.assertLessEqual(costs["oracle"], c + 1e-9, (p, costs))
+
+
 class NoPeeking(unittest.TestCase):
     def test_deployable_policies_ignore_hidden_truth(self):
         """Once a trace is fixed, the simulator's TRUE_P is only known to

@@ -28,7 +28,22 @@ import main
 import model
 
 PROMPTS = model.PROMPTS
-SHORT_LEN, LONG_LEN = model.SHORT_LEN, model.LONG_LEN
+
+# Model constants the sensitivity study varies. model.py reads them as module
+# globals at call time, so set_constants() changes them without editing model.py.
+DEFAULT_CONSTANTS = {name: getattr(model, name) for name in
+                     ("HIT_WORK", "MISS_WORK", "SHORT_LEN", "LONG_LEN", "REJECTION_PENALTY")}
+
+
+def set_constants(**overrides):
+    """Set model constants (defaults for any not given). Call before every run:
+    worker processes are reused, so a previous run's values must not leak."""
+    unknown = set(overrides) - set(DEFAULT_CONSTANTS)
+    if unknown:
+        raise ValueError(f"Unknown constants: {sorted(unknown)}")
+    for name, value in {**DEFAULT_CONSTANTS, **overrides}.items():
+        setattr(model, name, value)
+    main.SHORT_LEN, main.LONG_LEN = model.SHORT_LEN, model.LONG_LEN  # main copies these at import
 
 # Policies in a fixed order: this order is also the color order in every figure.
 POLICIES = (
@@ -43,7 +58,7 @@ POLICIES = (
 )
 OBSERVABLE_BASELINES = ("round_robin", "shortest_queue", "cache_affinity", "weighted_score")
 TUNABLE = {  # parameter grids for the industry-style rules, tuned on separate seeds
-    "cache_affinity": [1, 2, 3, 4, 5, 6],          # spill threshold on the cached server's queue count
+    "cache_affinity": [1, 2, 3, 4, 5, 6, 8, 10],  # spill threshold on the cached server's queue count
     "weighted_score": [0.5, 1.0, 1.5, 2.0, 3.0, 4.0],  # weight on queue count vs. miss cost
 }
 
@@ -113,7 +128,7 @@ def oracle(s, x, decode, problem, solution):
     service is one unit per step whatever the job mix, and reward depends only
     on total queued work."""
     index = model.aggregate_index(s, problem["capacity"])
-    k = 0 if decode == SHORT_LEN else 1
+    k = 0 if decode == model.SHORT_LEN else 1
     return int(solution["Gamma"][index, PROMPTS.index(x), k].argmax())
 
 
@@ -224,12 +239,16 @@ def run(trace, policy, param=None, true_p=main.TRUE_P,
 
 def _job(args):
     scenario, policy, param, seed, steps, settings = args
+    set_constants(**settings.get("constants", {}))
+    capacity = settings.get("capacity", model.CAPACITY)
     trace = main.generate_trace(steps, seed, settings["arrival_probability"],
                                 main.FREQUENCIES, settings["true_p"])
-    result = run(trace, policy, param, settings["true_p"], settings["arrival_probability"])
+    result = run(trace, policy, param, settings["true_p"], settings["arrival_probability"],
+                 capacity=capacity)
     row = {"scenario": scenario, "policy": policy, "param": param, "seed": seed,
            "arrival_probability": settings["arrival_probability"],
-           "true_p": "/".join(map(str, settings["true_p"]))}
+           "true_p": "/".join(map(str, settings["true_p"])), "capacity": capacity}
+    row.update({name.lower(): getattr(model, name) for name in DEFAULT_CONSTANTS})
     row.update({k: v for k, v in result.items() if k != "estimated_short_probabilities"})
     return row
 
@@ -297,38 +316,279 @@ def write_summary_md(summary, best, path, steps, seeds):
         f.write("\n".join(lines))
 
 
+def write_main_latex(summary, path):
+    """LaTeX rows for the report's main table: cost per request by load."""
+    rates = sorted({e["arrival_probability"] for e in summary if e["scenario"].startswith("rate_")})
+    cols = [("rate_" + str(r), f"$\\lambda={r}$") for r in rates] + [("heterogeneous_p", "het.\\ $p$")]
+    cell = {(e["scenario"], e["policy"]): e for e in summary}
+    lines = ["\\begin{tabular}{l" + "r" * len(cols) + "}", "\\toprule",
+             "Policy & " + " & ".join(c[1] for c in cols) + " \\\\", "\\midrule"]
+    for policy in POLICIES:
+        row = [f"{cell[(c, policy)]['cost_per_request']:.2f} $\\pm$ {cell[(c, policy)]['cost_per_request_se']:.2f}"
+               for c, _ in cols]
+        lines.append(policy.replace("_", "\\_") + " & " + " & ".join(row) + " \\\\")
+    closed = []
+    for c, _ in cols:
+        rule = min(cell[(c, p)]["cost_per_request"] for p in OBSERVABLE_BASELINES)
+        q, o = cell[(c, "qmdp_learned")]["cost_per_request"], cell[(c, "oracle")]["cost_per_request"]
+        closed.append(f"{100 * (rule - q) / (rule - o):.0f}\\%")
+    lines += ["\\midrule", "Gap closed & " + " & ".join(closed) + " \\\\", "\\bottomrule", "\\end{tabular}"]
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Sensitivity study: vary one model parameter at a time around the default.
+# ---------------------------------------------------------------------------
+
+SENSITIVITY_RATE = 0.35  # moderately loaded: where the policies differ most clearly
+SENSITIVITY_POLICIES = ("cache_affinity", "weighted_score", "belief_greedy",
+                        "qmdp_known", "qmdp_learned", "oracle")
+SENSITIVITY = {
+    # parameter: (label, values, how to apply one value to the settings)
+    "miss_work": ("Prefill work on a cache miss (hit = 1)", (2, 3, 5, 7),
+                  lambda v: {"constants": {"MISS_WORK": v}}),
+    "long_len": ("Long response length (short = 1)", (3, 5, 7),
+                 lambda v: {"constants": {"LONG_LEN": v}}),
+    "capacity": ("Per-server work cap", (6, 8, 10, 14, 20),
+                 lambda v: {"capacity": v}),
+    "rejection_penalty": ("Rejection penalty", (10, 30, 100),
+                          lambda v: {"constants": {"REJECTION_PENALTY": v}}),
+}
+
+
+def sensitivity_settings(quick):
+    out = []
+    for parameter, (_, values, apply) in SENSITIVITY.items():
+        if quick:
+            values = (values[0], values[-1])
+        for value in values:
+            settings = {"arrival_probability": SENSITIVITY_RATE, "true_p": main.TRUE_P}
+            settings.update(apply(value))
+            out.append((parameter, value, settings))
+    return out
+
+
+def gap_table(rows):
+    """Per (parameter, value): each policy's cost above the oracle, paired by seed
+    (same trace), as a percentage of the oracle's cost, with standard error; plus
+    the fraction of the best-rule-to-oracle gap that learned QMDP closes."""
+    table = []
+    for key in dict.fromkeys((r["parameter"], r["value"]) for r in rows):
+        group = [r for r in rows if (r["parameter"], r["value"]) == key]
+        by = {(r["policy"], r["seed"]): r["cost_per_request"] for r in group}
+        seeds = sorted({r["seed"] for r in group})
+        oracle_cost = np.array([by[("oracle", s)] for s in seeds])
+        entry = {"parameter": key[0], "value": key[1], "oracle_cost": float(oracle_cost.mean())}
+        best_rule = np.minimum([by[("cache_affinity", s)] for s in seeds],
+                               [by[("weighted_score", s)] for s in seeds])
+        series = {"best_rule": best_rule}
+        for policy in ("belief_greedy", "qmdp_known", "qmdp_learned"):
+            series[policy] = np.array([by[(policy, s)] for s in seeds])
+        for name, cost in series.items():
+            gap = 100 * (cost - oracle_cost) / oracle_cost
+            entry[name + "_gap_pct"] = float(gap.mean())
+            entry[name + "_gap_pct_se"] = float(gap.std(ddof=1) / np.sqrt(len(gap))) if len(gap) > 1 else 0.0
+        closed = (best_rule.mean() - series["qmdp_learned"].mean()) / (best_rule.mean() - oracle_cost.mean())
+        entry["gap_closed"] = float(closed)
+        entry["qmdp_learned_rejection"] = float(np.mean([r["rejection_rate"] for r in group
+                                                         if r["policy"] == "qmdp_learned"]))
+        entry["oracle_rejection"] = float(np.mean([r["rejection_rate"] for r in group
+                                                   if r["policy"] == "oracle"]))
+        table.append(entry)
+    return table
+
+
+def write_sensitivity_md(table, tuned, path, steps, seeds):
+    lines = ["# Sensitivity analysis", "",
+             f"Arrival probability {SENSITIVITY_RATE}, p = {main.TRUE_P}; one parameter varied at a time,",
+             "others at their defaults (miss work 3, long length 5, cap 10, rejection penalty 30).",
+             f"{len(seeds)} seeds x {steps} steps. Rules re-tuned for every setting: {tuned}.",
+             "Gap = % cost per request above the fully observable optimum, paired by seed (mean ± SE).",
+             "Gap closed = share of the best rule's gap to the optimum that learned QMDP removes.", "",
+             "| parameter | value | oracle cost | best rule gap | belief-greedy gap | QMDP known gap"
+             " | QMDP learned gap | gap closed | QMDP rejection | oracle rejection |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for e in table:
+        cells = [f"{e[n + '_gap_pct']:.1f}% ± {e[n + '_gap_pct_se']:.1f}"
+                 for n in ("best_rule", "belief_greedy", "qmdp_known", "qmdp_learned")]
+        lines.append(f"| {e['parameter']} | {e['value']} | {e['oracle_cost']:.2f} | " + " | ".join(cells)
+                     + f" | {100 * e['gap_closed']:.0f}% | {e['qmdp_learned_rejection']:.3f}"
+                     f" | {e['oracle_rejection']:.3f} |")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Figures. One color and marker per policy, in POLICIES order, in every figure.
+# ---------------------------------------------------------------------------
+
 COLORS = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948")
 MARKERS = ("o", "s", "^", "D", "v", "P", "X", "*")
+GRID = "#e6e5e1"
+RULE_COLOR, RULE_MARKER = "#52514e", "D"  # "best tuned rule" is a composite, drawn in neutral ink
 
 
-def plot(summary, out_dir):
+def _pyplot():
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False})
+    return plt
 
-    rate_rows = [e for e in summary if e["scenario"].startswith("rate_")]
-    metrics = (("cost_per_request", "Cost per request (time steps, rejection = 30)"),
-               ("mean_time", "Mean completion time (time steps)"),
-               ("p99_time", "p99 completion time (time steps)"),
+
+def _style(ax, xlabel, ylabel):
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    ax.grid(True, color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+
+
+def _rate_series(summary, policy, metric):
+    pts = sorted((e["arrival_probability"], e[metric], e[metric + "_se"])
+                 for e in summary if e["scenario"].startswith("rate_") and e["policy"] == policy)
+    return zip(*pts) if pts else None
+
+
+def plot(summary, out_dir):
+    plt = _pyplot()
+    metrics = (("cost_per_request", "Cost per request (time steps; rejection = 30)"),
+               ("mean_time", "Mean completion time, accepted (time steps)"),
+               ("p99_time", "p99 completion time, accepted (time steps)"),
                ("rejection_rate", "Rejection rate"))
     for metric, label in metrics:
-        fig, ax = plt.subplots(figsize=(6.4, 4.2))
+        fig, ax = plt.subplots(figsize=(5.5, 3.6))
         for i, policy in enumerate(POLICIES):
-            pts = sorted((e["arrival_probability"], e[metric], e[metric + "_se"])
-                         for e in rate_rows if e["policy"] == policy)
-            if not pts:
-                continue
-            xs, ys, se = zip(*pts)
-            ax.errorbar(xs, ys, yerr=se, color=COLORS[i], marker=MARKERS[i], markersize=6,
-                        linewidth=2, capsize=3, label=policy)
-        ax.set_xlabel("Arrival probability per time step (λ)")
-        ax.set_ylabel(label)
-        ax.grid(True, color="#e6e5e1", linewidth=0.8)
-        ax.spines[["top", "right"]].set_visible(False)
-        ax.legend(frameon=False, fontsize=8, ncol=2)
+            series = _rate_series(summary, policy, metric)
+            if series:
+                xs, ys, se = series
+                ax.errorbar(xs, ys, yerr=se, color=COLORS[i], marker=MARKERS[i], markersize=5,
+                            linewidth=1.8, capsize=2, label=policy)
+        _style(ax, "Arrival probability per time step (λ)", label)
+        ax.legend(frameon=False, fontsize=7, ncol=2)
         fig.tight_layout()
         fig.savefig(os.path.join(out_dir, f"{metric}_vs_rate.png"), dpi=200)
         plt.close(fig)
+
+    # p99 beside rejection rate: two panels, one y-axis each (never a dual axis).
+    fig, axes = plt.subplots(1, 2, figsize=(8.5, 3.4))
+    for ax, (metric, label) in zip(axes, (("p99_time", "p99 completion time (time steps)"),
+                                          ("rejection_rate", "Rejection rate"))):
+        for i, policy in enumerate(POLICIES):
+            series = _rate_series(summary, policy, metric)
+            if series:
+                xs, ys, se = series
+                ax.errorbar(xs, ys, yerr=se, color=COLORS[i], marker=MARKERS[i], markersize=5,
+                            linewidth=1.8, capsize=2, label=policy)
+        _style(ax, "Arrival probability per time step (λ)", label)
+    axes[0].axhline(model.CAPACITY, color="#52514e", linewidth=1, linestyle=":")
+    axes[0].annotate("work cap = 10", (0.16, model.CAPACITY), xytext=(0, -12),
+                     textcoords="offset points", fontsize=7, color="#52514e")
+    handles, labels = axes[1].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=4, frameon=False, fontsize=7)
+    fig.tight_layout(rect=(0, 0.12, 1, 1))
+    fig.savefig(os.path.join(out_dir, "p99_and_rejection_vs_rate.png"), dpi=200)
+    plt.close(fig)
+
+    # Headline: % above the fully observable optimum vs. load.
+    fig, ax = plt.subplots(figsize=(5.5, 3.6))
+    oracle = {e["arrival_probability"]: e["cost_per_request"] for e in summary
+              if e["scenario"].startswith("rate_") and e["policy"] == "oracle"}
+    for i, policy in enumerate(POLICIES[:-1]):
+        series = _rate_series(summary, policy, "cost_per_request")
+        if series:
+            xs, ys, _ = series
+            gaps = [100 * (y - oracle[x]) / oracle[x] for x, y in zip(xs, ys)]
+            ax.plot(xs, gaps, color=COLORS[i], marker=MARKERS[i], markersize=5, linewidth=1.8, label=policy)
+    _style(ax, "Arrival probability per time step (λ)", "Cost above fully observable optimum (%)")
+    ax.axhline(0, color="#52514e", linewidth=1)
+    ax.legend(frameon=False, fontsize=7, ncol=2)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, "gap_to_optimum_vs_rate.png"), dpi=200)
+    plt.close(fig)
+
+
+def plot_sensitivity(table, out_dir):
+    plt = _pyplot()
+    fig, axes = plt.subplots(2, 2, figsize=(8.5, 6.2))
+    lines = (("best_rule", "best tuned rule", RULE_COLOR, RULE_MARKER),
+             ("belief_greedy", "belief_greedy", COLORS[4], MARKERS[4]),
+             ("qmdp_learned", "qmdp_learned", COLORS[6], MARKERS[6]))
+    for ax, (parameter, (label, _, _)) in zip(axes.flat, SENSITIVITY.items()):
+        rows = sorted((e for e in table if e["parameter"] == parameter), key=lambda e: e["value"])
+        xs = [e["value"] for e in rows]
+        for name, legend, color, marker in lines:
+            ax.errorbar(xs, [e[name + "_gap_pct"] for e in rows], yerr=[e[name + "_gap_pct_se"] for e in rows],
+                        color=color, marker=marker, markersize=5, linewidth=1.8, capsize=2, label=legend)
+        ax.axhline(0, color="#52514e", linewidth=1)
+        _style(ax, label, "Cost above optimum (%)")
+        if parameter == "rejection_penalty":
+            ax.set_xscale("log")
+            ax.set_xticks(xs, [str(x) for x in xs])
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=3, frameon=False)
+    fig.tight_layout(rect=(0, 0.05, 1, 1))
+    fig.savefig(os.path.join(out_dir, "sensitivity_gap.png"), dpi=200)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Command line.
+# ---------------------------------------------------------------------------
+
+def _read_csv(path):
+    with open(path) as f:
+        rows = list(csv.DictReader(f))
+    for r in rows:
+        for k, v in r.items():
+            try:
+                r[k] = float(v) if any(c in v for c in ".en") and k not in ("scenario", "policy", "parameter", "true_p") else int(v)
+            except (ValueError, TypeError):
+                pass
+    return rows
+
+
+def _write_csv(rows, path):
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def run_main_study(pool, seeds, steps, tuning_seeds, quick, out):
+    default = {"arrival_probability": main.ARRIVAL_PROBABILITY, "true_p": main.TRUE_P}
+    best = tune(default, tuning_seeds, steps, pool)
+    print(f"tuned parameters: {best}", flush=True)
+    jobs = [(scenario, policy, best.get(policy), seed, steps, settings)
+            for scenario, settings in scenarios(quick) for policy in POLICIES for seed in seeds]
+    jobs.sort(key=lambda j: j[1] != "qmdp_learned")  # slowest first keeps cores busy
+    rows = pool.map(_job, jobs, chunksize=1)
+    _write_csv(rows, os.path.join(out, "results.csv"))
+    summary = summarize(rows)
+    write_summary_md(summary, best, os.path.join(out, "summary.md"), steps, seeds)
+    write_main_latex(summary, os.path.join(out, "table_main.tex"))
+    plot(summary, out)
+
+
+def run_sensitivity(pool, seeds, steps, tuning_seeds, quick, out):
+    settings_list = sensitivity_settings(quick)
+    tuned, jobs = {}, []
+    for parameter, value, settings in settings_list:
+        tuned[(parameter, value)] = tune(settings, tuning_seeds, steps, pool)
+        for policy in SENSITIVITY_POLICIES:
+            for seed in seeds:
+                jobs.append(((parameter, value), policy, tuned[(parameter, value)].get(policy),
+                             seed, steps, settings))
+    print(f"tuned parameters: {tuned}", flush=True)
+    jobs.sort(key=lambda j: j[1] != "qmdp_learned")
+    rows = pool.map(_job, jobs, chunksize=1)
+    for r in rows:
+        r["parameter"], r["value"] = r.pop("scenario")
+    _write_csv(rows, os.path.join(out, "sensitivity.csv"))
+    table = gap_table(rows)
+    write_sensitivity_md(table, {f"{p}={v}": t for (p, v), t in tuned.items()},
+                         os.path.join(out, "sensitivity.md"), steps, seeds)
+    plot_sensitivity(table, out)
 
 
 def main_cli(argv=None):
@@ -337,33 +597,33 @@ def main_cli(argv=None):
     parser.add_argument("--seeds", type=int, default=None)
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--out", default="results")
+    parser.add_argument("--only", choices=("main", "sensitivity"), default=None,
+                        help="run just one of the two studies")
+    parser.add_argument("--plots-only", action="store_true",
+                        help="redraw figures from existing CSVs without rerunning")
     args = parser.parse_args(argv)
     seeds = list(range(args.seeds or (3 if args.quick else 10)))
     steps = args.steps or (1500 if args.quick else 5000)
     tuning_seeds = [1000 + i for i in range(2 if args.quick else 5)]  # never used for evaluation
     os.makedirs(args.out, exist_ok=True)
 
-    with Pool() as pool:
-        default = {"arrival_probability": main.ARRIVAL_PROBABILITY, "true_p": main.TRUE_P}
-        best = tune(default, tuning_seeds, steps, pool)
-        print(f"tuned parameters: {best}", flush=True)
-        jobs = []
-        for scenario, settings in scenarios(args.quick):
-            for policy in POLICIES:
-                for seed in seeds:
-                    jobs.append((scenario, policy, best.get(policy), seed, steps, settings))
-        # Slowest (learned QMDP replans often) first, so cores stay busy.
-        jobs.sort(key=lambda j: j[1] != "qmdp_learned")
-        rows = pool.map(_job, jobs, chunksize=1)
+    if args.plots_only:
+        summary = summarize(_read_csv(os.path.join(args.out, "results.csv")))
+        write_main_latex(summary, os.path.join(args.out, "table_main.tex"))
+        plot(summary, args.out)
+        sens = os.path.join(args.out, "sensitivity.csv")
+        if os.path.exists(sens):
+            plot_sensitivity(gap_table(_read_csv(sens)), args.out)
+        return 0
 
-    with open(os.path.join(args.out, "results.csv"), "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-    summary = summarize(rows)
-    write_summary_md(summary, best, os.path.join(args.out, "summary.md"), steps, seeds)
-    plot(summary, args.out)
-    print(open(os.path.join(args.out, "summary.md")).read())
+    with Pool() as pool:
+        if args.only in (None, "main"):
+            run_main_study(pool, seeds, steps, tuning_seeds, args.quick, args.out)
+            print(open(os.path.join(args.out, "summary.md")).read(), flush=True)
+        if args.only in (None, "sensitivity"):
+            run_sensitivity(pool, seeds, steps, tuning_seeds, args.quick, args.out)
+            print(open(os.path.join(args.out, "sensitivity.md")).read(), flush=True)
+    return 0
 
 
 if __name__ == "__main__":
