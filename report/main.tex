@@ -1,0 +1,323 @@
+% =====================================================================
+% DRAFT for Josue and Theo to revise. The course requires the written
+% report to be in your own words and to end with an AI disclosure
+% statement (aa228.stanford.edu). Treat this as a skeleton with real
+% numbers: rewrite every paragraph yourselves before submitting, and
+% fill in the contributions and AI-disclosure sections truthfully.
+% Build: tectonic main.tex   (or pdflatex + bibtex, or upload to Overleaf)
+% Figures and table_main.tex are copied from ../theo-codex-outputs/results/ into figures/.
+% =====================================================================
+\documentclass{article}
+% NeurIPS 2025 style (the course accepts AAAI, AIAA, NeurIPS or IEEE templates).
+\usepackage[preprint]{neurips_2025}
+\makeatletter\renewcommand{\@noticestring}{AA228/CS238 Final Project, Stanford University, Fall 2026.}\makeatother
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{subcaption}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\graphicspath{{figures/}}
+\newcommand{\fillin}[1]{\textcolor{red}{[#1]}}
+
+\title{Cache-Aware LLM Routing as a POMDP}
+\author{%
+  Josue Arevalo\\ Stanford University\\ \texttt{jareval0@stanford.edu} \And
+  Theo Chiang\\ Stanford University\\ \texttt{jonchia@stanford.edu}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+LLM providers run many copies of a model and route each request to one server. A server
+that already holds a request's prompt prefix in its key-value (KV) cache skips most of the
+prefill work, but sending every request to the server holding its prefix lengthens that
+server's queue. Production routers settle this tradeoff with fixed per-request rules. We
+model routing as a partially observable Markov decision process (POMDP) in which the router
+sees queue lengths and cache contents but not how long each response will run. We solve the
+fully observable version exactly with value iteration to obtain an upper reference, and build a
+deployable router that tracks a discrete belief over hidden queued work, learns response-length
+probabilities with a Beta prior, and acts with QMDP. On a two-server, three-prompt-type
+simulator, across loads from light to heavy and ten independent seeds, the QMDP router closes
+59--68\% of the gap between the best tuned industry-style rule and the fully observable
+optimum, and learning the response-length probabilities costs almost nothing relative to knowing
+them. A sensitivity study shows QMDP approaches the optimum as cache misses get more expensive, falls
+further behind as hidden response lengths spread out, and beats the best re-tuned rule in all
+fifteen settings.
+\end{abstract}
+
+\section{Introduction}
+Before generating a response, an LLM server processes the entire prompt: the application's
+system prompt, the conversation so far, and the user's new message. Servers store the
+intermediate results in a KV cache, and a new request whose beginning (prefix) matches a cached
+prompt only needs the new portion processed \citep{zheng2023sglang}. Shared prefixes are common
+because users of one application share its system prompt, and each turn of a conversation resends
+the turns before it. Each server's cache is private, so the router's choice determines whether a
+request finds its prefix. Routing for cache hits concentrates load; spreading load duplicates
+work across caches \citep{srivatsa2025preble}.
+
+Deployed systems use fixed rules applied one request at a time. OpenAI routes requests with the
+same prefix to the same machine and spills overflow to others \citep{openai_prompt_caching};
+NVIDIA Dynamo scores servers by prefix overlap and load with a hand-tuned weight
+\citep{nvidia_dynamo}. Neither accounts for how a decision now changes the cost of later
+requests: placing a prompt on a server evicts what was cached there.
+
+We study this as a sequential decision problem under uncertainty \citep{kochenderfer2022}.
+Our contributions are: (1) a small POMDP model of cache-aware routing with hidden response
+lengths; (2) the exact optimal policy for the fully observable version, used as a reference;
+(3) a deployable router combining a discrete state filter, Bayesian learning of response
+lengths, and QMDP; and (4) a comparison against tuned industry-style rules across loads,
+plus a sensitivity analysis over the model's main parameters.
+
+\section{Related Work}
+SGLang's RadixAttention \citep{zheng2023sglang} reuses cached prefixes within one server.
+Preble \citep{srivatsa2025preble} schedules prompts across servers to balance prefix reuse
+against load, using heuristics that combine cache overlap and queue state. OpenAI's prompt
+caching \citep{openai_prompt_caching} and NVIDIA Dynamo's KV-aware router \citep{nvidia_dynamo}
+are the industry rules we model as baselines. These systems are heuristic; our aim is to
+measure, on a model small enough to solve exactly, how far such rules are from optimal and how
+much a belief-based planner from the course recovers. Our methods come from
+\citet{kochenderfer2022}: value iteration (Ch.~7), Bayesian parameter learning (Ch.~4),
+discrete state filtering (Ch.~19), and QMDP (Ch.~21).
+
+\section{Problem Formulation}\label{sec:model}
+Two servers each serve one unit of work per time step, first-in first-out. Requests have one of
+three prompt types $x \in \{A, B, C\}$ with frequencies $(0.6, 0.3, 0.1)$; at each step a
+request arrives with probability $\lambda$. A request's work is its prefill (1 on a cache hit,
+3 on a miss) plus its decode length (1 if short, 5 if long); type $x$ is short with probability
+$p_x$ (0.7 by default). Table~\ref{tab:params} lists the defaults.
+
+\paragraph{States.} Each server $i$ has a FIFO queue of requests with their remaining work, and a
+cached prompt type $c_i$. Queued work per server is capped at $W = 10$.
+
+\paragraph{Actions.} On an arrival the router picks a server $a \in \{1, 2\}$.
+
+\paragraph{Transitions.} If the chosen server's queued work $w_a$ plus the new request's work fits
+under the cap, the request is admitted and the server's cache becomes $x$; otherwise it is
+rejected and nothing changes. Then each busy server completes one unit of work.
+
+\paragraph{Reward.} The negative completion time of the incoming request, with a fixed penalty
+for rejection:
+\begin{equation}
+R(s, a) = \begin{cases} -(w_a + \text{prefill}(c_a, x) + \text{decode}) & \text{if admitted},\\
+-30 & \text{if rejected}.\end{cases}
+\end{equation}
+Penalizing completion time rather than rewarding cache hits keeps the policy from piling
+requests onto one server. We discount with $\gamma = 0.95$.
+
+\paragraph{Observations.} The router sees the number of queued requests at each server, the
+cache contents, the incoming prompt type, whether the request was admitted, and the decode
+length of any request that just finished. It does not see the incoming request's decode length
+or the remaining work of queued requests. This is the source of partial observability.
+
+\paragraph{Changes since the proposal.} The proposal drew one request every step. Because every
+request needs at least two units of work and the two servers together serve two units per step,
+that regime has no spare capacity and mostly tests which requests get rejected. We instead let a
+request arrive with probability $\lambda$ and sweep $\lambda$ from light to heavy load.
+
+\begin{table}[t]
+\centering\small
+\caption{Model parameters and defaults. Starred parameters are varied in Section~\ref{sec:sens}.}
+\label{tab:params}
+\begin{tabular}{lll}
+\toprule
+Parameter & Default & Varied over \\
+\midrule
+Servers & 2 & -- \\
+Prompt types / frequencies & A, B, C / 0.6, 0.3, 0.1 & -- \\
+Arrival probability $\lambda$ & 0.25 & 0.15, 0.25, 0.35, 0.45, 0.55 \\
+Prefill work, hit / miss$^*$ & 1 / 3 & miss $\in$ \{2, 3, 5, 7\} \\
+Decode length, short / long$^*$ & 1 / 5 & long $\in$ \{3, 5, 7\} \\
+Short-response probability $p_x$ & 0.7 (all types) & (0.9, 0.5, 0.2) \\
+Per-server work cap $W^*$ & 10 & 6, 8, 10, 14, 20 \\
+Rejection penalty$^*$ & 30 & 10, 30, 100 \\
+Discount $\gamma$ & 0.95 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Approach}
+\subsection{Fully observable reference: value iteration}
+If the router could see each server's remaining work and the incoming decode length, the
+problem would be an MDP. Because each server serves one unit per step regardless of how its
+work is split among requests, and the reward depends only on total queued work, the aggregate
+state $(w_1, w_2, c_1, c_2)$ is sufficient: $11 \cdot 11 \cdot 3 \cdot 3 = 1089$ states. We
+solve it with value iteration (Algorithms 7.7--7.8 of \citet{kochenderfer2022}), with the
+random arrival folded into the backup:
+\begin{equation}
+U(s) = (1-\lambda)\,\gamma\,U(s_{\text{idle}}) + \lambda \sum_x f_x \sum_{d} P(d \mid x)
+\max_a \big[ R(s, x, d, a) + \gamma\, U(s'_{x,d,a}) \big].
+\end{equation}
+The converged action values $Q(s, x, d, a)$ define the \emph{oracle}: the optimal policy when
+the queued work and the incoming length are visible. It is not deployable; it bounds what any
+router could achieve in expectation on the discounted objective.
+
+\subsection{Belief over hidden work: discrete state filter}
+The deployable router keeps a belief $b$, a distribution over detailed queue states (each
+queued request's remaining work). After each step it predicts every successor state under each
+possible decode length of the new request, keeps those whose predicted observation matches what
+was observed (admission, queue counts, caches, completed lengths), and renormalizes: the discrete
+state filter of Section~19.2 (Algorithm~19.2). Because observations are deterministic given the
+state, this reduces to filtering out inconsistent successors; the belief never held more than
+eight states in our runs.
+
+\subsection{Acting: QMDP}
+QMDP (Section~21.1, Algorithm~21.2) scores each action by the belief-weighted fully observable
+action values, here also averaging over the hidden length $d$ of the incoming request:
+\begin{equation}
+\text{score}(a) = \sum_s b(s) \sum_d P(d \mid x)\, Q(\bar{s}, x, d, a),
+\end{equation}
+where $\bar{s}$ is the aggregate of detailed state $s$. QMDP assumes all uncertainty disappears
+after one step, so it assigns no value to gathering information. In this problem no routing
+action reveals more about hidden lengths than another, so we expected that weakness to matter
+little.
+
+\subsection{Learning response lengths: Beta--Bernoulli}
+The router does not know $p_x$. It keeps a $\text{Beta}(1, 1)$ prior per prompt type and
+updates it when a request finishes and reveals its length (Section~4.2.1). It replans every 10
+steps with the posterior means, warm-starting value iteration from the previous $U$. Learning only
+from completed requests is biased: long requests are rejected more often, so completions
+over-represent short ones. Before seeing a request's length, the router therefore marks it as a
+training sample only if both possible lengths would fit on the chosen server in every state of its
+belief, so admission cannot depend on the hidden length.
+
+\subsection{Baselines}
+\begin{itemize}\setlength\itemsep{0pt}
+\item \textbf{Round robin} and \textbf{shortest queue} (fewest queued requests) ignore caches.
+\item \textbf{Cache affinity} (OpenAI-style): send to a server caching $x$ unless its queue has at
+least $\theta$ requests, else to the shorter queue.
+\item \textbf{Weighted score} (Dynamo-style): minimize $w \cdot \text{queued requests} +
+(\text{miss prefill} - \text{hit prefill})$.
+\item \textbf{Belief greedy}: the same belief as QMDP, but maximizes expected immediate reward,
+isolating the value of lookahead.
+\item \textbf{QMDP with known $p$}: isolates the cost of learning $p$.
+\end{itemize}
+$\theta$ and $w$ are tuned by grid search on five seeds never used for evaluation, separately for
+every setting in the sensitivity study.
+
+\section{Experiments}
+\subsection{Setup and metrics}
+Every policy runs on the same ten independent traces of 5{,}000 steps per setting, starting from
+empty queues with both caches holding A. We report the undiscounted \emph{cost per request}
+(completion time, or 30 for a rejection), mean and 99th-percentile completion time of admitted
+requests, and the rejection rate. Uncertainty is the standard error across seeds; requests within
+a run are not independent, so we never treat them as samples. Gaps to the oracle are paired by
+seed. The code reproduces every number with one command (\texttt{python3 evaluate.py}); unit
+tests check hand-worked cases, that the router never reads hidden quantities, and that no policy
+beats the oracle on average at default settings.
+
+\subsection{Results across load}
+\begin{table}[t]
+\centering\small
+\caption{Cost per request (mean $\pm$ s.e. over 10 seeds; lower is better). Gap closed is the
+share of the best rule's gap to the oracle that learned QMDP removes.}
+\label{tab:main}
+\resizebox{\linewidth}{!}{\input{figures/table_main.tex}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}{0.49\linewidth}\includegraphics[width=\linewidth]{cost_per_request_vs_rate.png}
+\caption{Cost per request.}\end{subfigure}
+\begin{subfigure}{0.49\linewidth}\includegraphics[width=\linewidth]{gap_to_optimum_vs_rate.png}
+\caption{Cost above the fully observable optimum.}\end{subfigure}
+\caption{Policies across load. QMDP (learned and known $p$, overlapping) sits between the best
+rule and the oracle at every load.}
+\label{fig:load}
+\end{figure}
+
+Table~\ref{tab:main} and Figure~\ref{fig:load} show the main comparison. Cache-blind rules
+are worst at every load. The two tuned industry-style rules recover much of the cache benefit,
+and the Dynamo-style weighted score is the better of the two above light load. Learned QMDP
+beats every rule at every load and closes 59--68\% of the gap between the best rule and the
+oracle; at the default load ($\lambda = 0.25$) it costs 4.75 steps per request against 4.99 for
+the best rule and 4.59 for the oracle. Learned and known-$p$ QMDP are within one standard error
+of each other everywhere, so learning $p$ from completions costs almost nothing here. Belief
+greedy, which uses the same belief without lookahead, is worse than QMDP at every load and falls
+behind the weighted-score rule at $\lambda \ge 0.45$, so the gain comes from planning ahead, not
+from the belief alone. With heterogeneous response lengths ($p = (0.9, 0.5, 0.2)$), QMDP closes
+69\% of the gap.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\linewidth]{p99_and_rejection_vs_rate.png}
+\caption{Tail latency beside rejection rate. p99 completion time of admitted requests saturates
+at the work cap of 10 for almost every policy, so differences in the tail show up as
+rejections.}
+\label{fig:tail}
+\end{figure}
+
+\paragraph{Tail latency.} The proposal planned to compare p99 completion time. Admission requires
+the request to finish within the cap, so admitted requests can never take longer than 10 steps,
+and p99 reaches 10 for nearly every policy at $\lambda \ge 0.25$ (Figure~\ref{fig:tail}). The
+tail difference between policies appears instead as rejections: at $\lambda = 0.45$ learned QMDP
+rejects 5.8\% of requests versus 6.9\% for the best rule and 5.3\% for the oracle. Interestingly, the
+weighted-score rule has a lower mean completion time than QMDP at some loads, because it rejects
+more of the requests that would have waited longest; cost per request accounts for that.
+
+\subsection{Sensitivity analysis}\label{sec:sens}
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\linewidth]{sensitivity_gap.png}
+\caption{Cost above the fully observable optimum as one parameter varies ($\lambda = 0.35$;
+others at defaults). Rules are re-tuned at every setting.}
+\label{fig:sens}
+\end{figure}
+
+We vary one parameter at a time at $\lambda = 0.35$ (Figure~\ref{fig:sens}; every value is in
+\texttt{results/sensitivity.md}). Across all fifteen settings, learned QMDP stays closer to the
+oracle than the best re-tuned rule and closes 43--100\% of its gap (typically 55--65\%).
+\begin{itemize}\setlength\itemsep{0pt}
+\item \textbf{Cache-hit benefit.} As a miss grows from 2 to 7 units, QMDP's gap to the oracle
+falls from 2.6\% to zero: when cache placement dominates the cost, the hidden response length
+matters less and QMDP's approximation loses almost nothing. Belief greedy degrades (4.2\% to
+8.8--11\%) because it ignores what a placement does to later requests.
+\item \textbf{Response-length spread.} A longer long response (3 to 7 units) widens QMDP's gap
+(1.4\% to 3.2\%), as expected: more of the cost hinges on what the router cannot see.
+\item \textbf{Work cap.} QMDP's gap stays between 1.4\% and 3.8\%. Belief greedy falls furthest
+behind with a large cap (12.6\% at $W = 20$), where long queues let myopic choices pile up.
+\item \textbf{Rejection penalty.} A penalty of 100 widens every gap (best rule 21\%, QMDP 10\%):
+avoiding rejections requires knowing which queued requests are long, which only the oracle sees.
+With a penalty of 10 the oracle rejects more requests than QMDP (7.0\% vs.\ 4.6\%), trading
+cheap rejections for shorter completion times.
+\end{itemize}
+
+\section{Discussion and Limitations}
+\begin{itemize}\setlength\itemsep{0pt}
+\item \textbf{The oracle bounds the discounted objective, not every metric.} Value iteration
+optimizes discounted reward with $\gamma = 0.95$; we report undiscounted cost per request. When
+misses are very expensive, QMDP matches the oracle within noise on that metric.
+\item \textbf{QMDP is an approximation.} It assumes uncertainty vanishes after one step. Its known
+weakness, ignoring the value of information, matters little here because no routing action
+reveals more than another; problems where the router could probe servers would differ.
+\item \textbf{Learning is decoupled from planning.} We replan with posterior means rather than
+planning over the joint belief on queue state and $p$, and we learn only from requests that
+would have fit whatever their length.
+\item \textbf{Scale.} Two servers and three prompt types keep exact value iteration cheap
+(1{,}089 aggregate states). The aggregate state grows as $(W+1)^n 3^n$ for $n$ servers, so larger
+systems need online methods such as rollout or POMCP (Chapters~9 and~22).
+\item \textbf{Model simplifications.} Caches hold one prompt type, prefixes match all-or-nothing,
+the router knows $\lambda$ and prompt frequencies, arrivals are independent across steps, and
+cache contents are visible to the router.
+\end{itemize}
+
+\section{Conclusion and Future Work}
+On a model small enough to solve exactly, fixed cache-aware routing rules leave a measurable gap
+to the optimal fully observable policy, and a belief-based QMDP router that learns response
+lengths online closes most of it. Future work: more servers and prompt types with online
+planning (rollout, POMCP), bursty and replayed real traffic, partial prefix matches and
+multi-prompt caches, and stale cache information.
+
+\section*{Contributions}
+\fillin{Confirm and edit.} Theo Chiang built the simulator, the discrete state filter, value
+iteration, QMDP, and Beta learning, with correctness tests. Josue Arevalo built the evaluation:
+baseline policies, the fully observable reference, multi-seed experiments, sensitivity analysis,
+and figures. Both wrote the proposal, status update, and this report.
+
+\section*{AI Disclosure}
+\fillin{Required by the course. State truthfully which AI tools each of you used and for what,
+e.g. code generation, debugging, brainstorming, editing.}
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}
